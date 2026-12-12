@@ -3,6 +3,7 @@
 #[cfg(unix)]
 use std::os::unix::io::RawFd;
 use std::{
+    collections::HashSet,
     io, mem,
     net::{IpAddr, SocketAddr},
     sync::Arc,
@@ -44,18 +45,26 @@ use crate::local::{context::ServiceContext, loadbalancing::PingBalancer};
 use self::{ip_packet::IpPacket, tcp::TcpTun, udp::UdpTun, virt_device::TokenBuffer};
 
 mod ip_packet;
+#[cfg(target_os = "windows")]
+mod route;
 mod tcp;
 mod udp;
 mod virt_device;
+
+#[cfg(target_os = "windows")]
+use self::route::RouteGuard;
 
 /// Tun service builder
 pub struct TunBuilder {
     context: Arc<ServiceContext>,
     balancer: PingBalancer,
     tun_config: TunConfiguration,
+    tun_interface_name: Option<String>,
     udp_expiry_duration: Option<Duration>,
     udp_capacity: Option<usize>,
     mode: Mode,
+    /// Shadowsocks server endpoints that must never be proxied back into TUN.
+    server_endpoints: HashSet<IpAddr>,
 }
 
 /// TunConfiguration contains a HANDLE, which is a *mut c_void on Windows.
@@ -68,9 +77,11 @@ impl TunBuilder {
             context,
             balancer,
             tun_config: TunConfiguration::default(),
+            tun_interface_name: None,
             udp_expiry_duration: None,
             udp_capacity: None,
             mode: Mode::TcpOnly,
+            server_endpoints: HashSet::new(),
         }
     }
 
@@ -83,6 +94,7 @@ impl TunBuilder {
     }
 
     pub fn name(&mut self, name: &str) {
+        self.tun_interface_name = Some(name.to_owned());
         self.tun_config.tun_name(name);
     }
 
@@ -103,6 +115,13 @@ impl TunBuilder {
         self.mode = mode;
     }
 
+    /// Set the Shadowsocks server endpoints that must be dropped if they ever
+    /// reach the TUN ingress path. This is a hard loop-prevention guard for
+    /// plugin traffic (for example kcptun) that is not bound to an interface.
+    pub fn server_endpoints(&mut self, endpoints: impl IntoIterator<Item = IpAddr>) {
+        self.server_endpoints = endpoints.into_iter().collect();
+    }
+
     /// Build Tun server
     pub async fn build(mut self) -> io::Result<Tun> {
         self.tun_config.layer(Layer::L3).up();
@@ -114,6 +133,17 @@ impl TunBuilder {
         //     // IFF_NO_PI preventing excessive buffer reallocating
         //     tun_config.packet_information(false);
         // });
+
+        // Install `/32` bypass routes before the TUN device adds its default route.
+        // This is what keeps kcptun and other plugin subprocesses on the physical NIC.
+        #[cfg(target_os = "windows")]
+        let route_guard = {
+            let endpoints: Vec<IpAddr> = self.server_endpoints.iter().copied().collect();
+            Some(RouteGuard::new(
+                &endpoints,
+                self.tun_interface_name.as_deref(),
+            )?)
+        };
 
         let device = match create_as_async(&self.tun_config) {
             Ok(d) => d,
@@ -137,6 +167,9 @@ impl TunBuilder {
             udp_cleanup_interval,
             udp_keepalive_rx,
             mode: self.mode,
+            server_endpoints: self.server_endpoints,
+            #[cfg(target_os = "windows")]
+            _route_guard: route_guard,
         })
     }
 }
@@ -149,6 +182,9 @@ pub struct Tun {
     udp_cleanup_interval: Duration,
     udp_keepalive_rx: mpsc::Receiver<SocketAddr>,
     mode: Mode,
+    server_endpoints: HashSet<IpAddr>,
+    #[cfg(target_os = "windows")]
+    _route_guard: Option<RouteGuard>,
 }
 
 impl Tun {
@@ -284,6 +320,19 @@ impl Tun {
 
         let src_ip_addr = packet.src_addr();
         let dst_ip_addr = packet.dst_addr();
+
+        // Hard loop-prevention guard. If a plugin connection (for example kcptun) is
+        // accidentally routed into TUN, drop it instead of proxying it back through
+        // the same server. Without this, the packet can loop forever between TUN,
+        // sslocal and the plugin.
+        if self.server_endpoints.contains(&dst_ip_addr) {
+            warn!(
+                "[TUN] dropping packet to Shadowsocks server endpoint {} to prevent routing loop",
+                dst_ip_addr
+            );
+            return Ok(());
+        }
+
         let src_non_unicast = src_ip_addr == *device_broadcast_addr
             || match src_ip_addr {
                 IpAddr::V4(v4) => v4.is_broadcast() || v4.is_multicast() || v4.is_unspecified(),

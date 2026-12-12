@@ -1,12 +1,16 @@
 use std::{
     ffi::OsString,
     future::Future,
-    sync::atomic::{AtomicU32, Ordering},
-    time::Duration,
+    sync::{
+        OnceLock,
+        atomic::{AtomicU32, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
 };
 
 use clap::Command;
-use log::{error, info};
+use log::{error, info, warn};
 use shadowsocks_rust::{
     error::ShadowsocksResult,
     service::{local, manager, server},
@@ -14,15 +18,113 @@ use shadowsocks_rust::{
 use tokio::{runtime::Runtime, sync::oneshot};
 use windows_service::{
     define_windows_service,
-    service::{ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType},
+    service::{
+        ServiceAccess, ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType,
+    },
     service_control_handler::{self, ServiceControlHandlerResult, ServiceStatusHandle},
     service_dispatcher,
+    service_manager::{ServiceManager, ServiceManagerAccess},
 };
 
 const SERVICE_NAME: &str = "ssservice";
+const PROXY_SERVICE_NAME: &str = "shadowsocks-rust-service";
+const TUN_SERVICE_NAME: &str = "shadowsocks-rust-tun-service";
 const SERVICE_EXIT_CODE_ARGUMENT_ERROR: u32 = 100;
 const SERVICE_EXIT_CODE_EXITED_UNEXPECTEDLY: u32 = 101;
 const SERVICE_EXIT_CODE_CREATE_FAILED: u32 = 102;
+
+static SERVICE_NAME_OVERRIDE: OnceLock<String> = OnceLock::new();
+
+/// Remove `--service-name <name>` or `--service-name=<name>` from an argument list.
+fn take_service_name(args: &mut Vec<OsString>) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        let value = args[i].to_string_lossy().into_owned();
+
+        if value == "--service-name" {
+            if i + 1 >= args.len() {
+                return None;
+            }
+            let name = args[i + 1].to_string_lossy().into_owned();
+            args.drain(i..=i + 1);
+            return Some(name);
+        }
+
+        if let Some(name) = value.strip_prefix("--service-name=") {
+            if name.is_empty() {
+                return None;
+            }
+            let name = name.to_owned();
+            args.remove(i);
+            return Some(name);
+        }
+
+        i += 1;
+    }
+    None
+}
+
+fn current_service_name() -> String {
+    SERVICE_NAME_OVERRIDE
+        .get()
+        .cloned()
+        .unwrap_or_else(|| SERVICE_NAME.to_owned())
+}
+
+/// Stop the service that represents the other mode. This is the runtime half of
+/// the Proxy/TUN mutual exclusion contract.
+fn stop_peer_service(current_service_name: &str) -> windows_service::Result<()> {
+    let peer_service_name = if current_service_name.contains("tun") {
+        PROXY_SERVICE_NAME
+    } else {
+        TUN_SERVICE_NAME
+    };
+
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+
+    let service = match manager.open_service(
+        peer_service_name,
+        ServiceAccess::QUERY_STATUS | ServiceAccess::STOP,
+    ) {
+        Ok(service) => service,
+        Err(_) => {
+            // The other service is not installed. This is normal during the first install
+            // or when only one mode has ever been configured.
+            return Ok(());
+        }
+    };
+
+    let status = service.query_status()?;
+    if status.current_state == ServiceState::Stopped {
+        return Ok(());
+    }
+
+    info!(
+        "stopping peer service \"{}\" to enforce Proxy/TUN mutual exclusion",
+        peer_service_name
+    );
+
+    if let Err(err) = service.stop() {
+        warn!("failed to request stop for peer service \"{}\": {}", peer_service_name, err);
+    }
+
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(60) {
+        match service.query_status() {
+            Ok(status) if status.current_state == ServiceState::Stopped => {
+                info!("peer service \"{}\" stopped", peer_service_name);
+                return Ok(());
+            }
+            Ok(_) => thread::sleep(Duration::from_millis(500)),
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(windows_service::Error::Winapi(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!("peer service \"{}\" did not stop within 60 seconds", peer_service_name),
+    )))
+}
 
 #[inline]
 fn set_service_status(
@@ -104,7 +206,11 @@ where
             )?;
         }
         Err(err) => {
-            error!("failed to create service, exit code: {:?}", err.exit_code());
+            error!(
+                "failed to create service, exit code: {:?}, error: {:?}",
+                err.exit_code(),
+                err
+            );
 
             // Report running state
             set_service_status(
@@ -119,7 +225,13 @@ where
     Ok(())
 }
 
-fn service_main(arguments: Vec<OsString>) -> Result<(), windows_service::Error> {
+fn service_main(mut arguments: Vec<OsString>) -> Result<(), windows_service::Error> {
+    if let Some(name) = take_service_name(&mut arguments) {
+        let _ = SERVICE_NAME_OVERRIDE.set(name);
+    }
+
+    let service_name = current_service_name();
+
     // Create a Oneshot channel for receiving Stop event
     let (stop_sender, stop_receiver) = oneshot::channel();
 
@@ -138,7 +250,7 @@ fn service_main(arguments: Vec<OsString>) -> Result<(), windows_service::Error> 
     };
 
     // Register system service event handler
-    let status_handle = service_control_handler::register(SERVICE_NAME, event_handler)?;
+    let status_handle = service_control_handler::register(&service_name, event_handler)?;
 
     // Report SERVICE_START_PENDING
     // https://learn.microsoft.com/en-us/windows/win32/services/writing-a-servicemain-function
@@ -146,7 +258,7 @@ fn service_main(arguments: Vec<OsString>) -> Result<(), windows_service::Error> 
         &status_handle,
         ServiceState::StartPending,
         ServiceExitCode::Win32(0),
-        Duration::from_secs(30),
+        Duration::from_secs(60),
     )?;
 
     let app = Command::new("shadowsocks service")
@@ -161,11 +273,15 @@ fn service_main(arguments: Vec<OsString>) -> Result<(), windows_service::Error> 
             manager::define_command_line_options(Command::new("manager")).about("Shadowsocks Server Manager service"),
         );
 
-    let matches_result = if arguments.len() <= 1 {
-        app.try_get_matches()
+    let mut clap_arguments: Vec<OsString> = if arguments.len() <= 1 {
+        std::env::args_os().collect()
     } else {
-        app.try_get_matches_from(arguments)
+        arguments
     };
+    // Make sure the private `--service-name` option never reaches clap.
+    take_service_name(&mut clap_arguments);
+
+    let matches_result = app.try_get_matches_from(clap_arguments);
 
     let matches = match matches_result {
         Ok(m) => m,
@@ -180,6 +296,19 @@ fn service_main(arguments: Vec<OsString>) -> Result<(), windows_service::Error> 
             return Err(windows_service::Error::LaunchArgumentsNotSupported);
         }
     };
+
+    // Enforce Proxy/TUN mutual exclusion only after the command line has been validated.
+    // A typo in the service configuration must not take down the other, healthy mode.
+    if let Err(err) = stop_peer_service(&service_name) {
+        error!("failed to stop peer service for mutual exclusion: {}", err);
+        set_service_status(
+            &status_handle,
+            ServiceState::Stopped,
+            ServiceExitCode::ServiceSpecific(SERVICE_EXIT_CODE_CREATE_FAILED),
+            Duration::default(),
+        )?;
+        return Err(err);
+    }
 
     match matches.subcommand() {
         Some(("local", matches)) => handle_create_service_result(status_handle, local::create(matches), stop_receiver),
@@ -202,6 +331,76 @@ fn service_entry(arguments: Vec<OsString>) {
 define_windows_service!(ffi_service_entry, service_entry);
 
 fn main() -> Result<(), windows_service::Error> {
-    service_dispatcher::start(SERVICE_NAME, ffi_service_entry)?;
+    let mut args: Vec<OsString> = std::env::args_os().collect();
+    let service_name = take_service_name(&mut args).unwrap_or_else(|| SERVICE_NAME.to_owned());
+    let _ = SERVICE_NAME_OVERRIDE.set(service_name.clone());
+
+    service_dispatcher::start(&service_name, ffi_service_entry)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn takes_service_name_with_space() {
+        let mut args: Vec<OsString> = [
+            "sswinservice.exe",
+            "--service-name",
+            "shadowsocks-rust-tun-service",
+            "local",
+            "-c",
+            "tun.json",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+
+        assert_eq!(
+            take_service_name(&mut args).as_deref(),
+            Some("shadowsocks-rust-tun-service")
+        );
+        assert_eq!(
+            args,
+            ["sswinservice.exe", "local", "-c", "tun.json"]
+                .into_iter()
+                .map(OsString::from)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn takes_service_name_with_equals() {
+        let mut args: Vec<OsString> = ["sswinservice.exe", "--service-name=proxy-service", "local"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+
+        assert_eq!(take_service_name(&mut args).as_deref(), Some("proxy-service"));
+        assert_eq!(
+            args,
+            ["sswinservice.exe", "local"]
+                .into_iter()
+                .map(OsString::from)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn leaves_args_unchanged_without_service_name() {
+        let mut args: Vec<OsString> = ["sswinservice.exe", "local", "-c", "proxy.json"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+
+        assert_eq!(take_service_name(&mut args), None);
+        assert_eq!(
+            args,
+            ["sswinservice.exe", "local", "-c", "proxy.json"]
+                .into_iter()
+                .map(OsString::from)
+                .collect::<Vec<_>>()
+        );
+    }
 }

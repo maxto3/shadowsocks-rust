@@ -2,6 +2,9 @@
 
 use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 
+#[cfg(feature = "local-tun")]
+use std::{collections::HashSet, net::IpAddr};
+
 use futures::future;
 use log::trace;
 use shadowsocks::{
@@ -199,6 +202,12 @@ impl Server {
         }
 
         assert!(!config.local.is_empty(), "no valid local server configuration");
+
+        // Collect Shadowsocks server endpoints before `config.server` is moved into the balancer.
+        // TUN uses this set as a last-resort ingress guard so plugin traffic (kcptun, etc.) can
+        // never be proxied back into the tunnel and loop.
+        #[cfg(feature = "local-tun")]
+        let tun_server_endpoints = collect_tun_server_endpoints(&config.server);
 
         // Create a service balancer for choosing between multiple servers
         let balancer = {
@@ -462,6 +471,7 @@ impl Server {
                         builder.udp_expiry_duration(d);
                     }
                     builder.mode(local_config.mode);
+                    builder.server_endpoints(tun_server_endpoints.iter().copied());
                     #[cfg(unix)]
                     if let Some(fd) = local_config.tun_device_fd {
                         builder.file_descriptor(fd);
@@ -661,6 +671,71 @@ impl Server {
     pub fn fake_dns_servers(&self) -> &[FakeDns] {
         &self.fake_dns_servers
     }
+}
+
+#[cfg(feature = "local-tun")]
+fn collect_tun_server_endpoints(servers: &[crate::config::ServerInstanceConfig]) -> Vec<IpAddr> {
+    use shadowsocks::config::ServerAddr;
+
+    let mut endpoints = HashSet::new();
+
+    for instance in servers {
+        match instance.config.addr() {
+            ServerAddr::SocketAddr(addr) => match addr.ip() {
+                IpAddr::V4(ip) => {
+                    endpoints.insert(IpAddr::V4(ip));
+                }
+                IpAddr::V6(ip) => {
+                    log::warn!(
+                        "TUN loop guard ignores IPv6 server endpoint {}; TUN mode is IPv4-only",
+                        ip
+                    );
+                }
+            },
+            ServerAddr::DomainName(domain, _) => {
+                log::warn!(
+                    "TUN loop guard cannot resolve domain server endpoint {}; use a literal IPv4 address for TUN mode",
+                    domain
+                );
+            }
+        }
+
+        if let Some(plugin) = instance.config.plugin() {
+            if let Some(opts) = plugin.plugin_opts.as_deref() {
+                for option in opts.split(';') {
+                    let option = option.trim();
+                    let Some(remote_addr) = option.strip_prefix("remoteaddr=") else {
+                        continue;
+                    };
+
+                    let host = match remote_addr.rfind(':') {
+                        Some(index) => &remote_addr[..index],
+                        None => remote_addr,
+                    };
+
+                    match host.parse::<IpAddr>() {
+                        Ok(IpAddr::V4(ip)) => {
+                            endpoints.insert(IpAddr::V4(ip));
+                        }
+                        Ok(IpAddr::V6(ip)) => {
+                            log::warn!(
+                                "TUN loop guard ignores IPv6 plugin endpoint {}; TUN mode is IPv4-only",
+                                ip
+                            );
+                        }
+                        Err(_) => {
+                            log::warn!(
+                                "TUN loop guard cannot use plugin endpoint domain {}; use a literal IPv4 address for TUN mode",
+                                host
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    endpoints.into_iter().collect()
 }
 
 #[cfg(feature = "local-flow-stat")]
