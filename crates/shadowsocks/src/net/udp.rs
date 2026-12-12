@@ -11,6 +11,7 @@
 ))]
 use std::io::{ErrorKind, IoSlice, IoSliceMut};
 use std::{
+    borrow::Cow,
     io,
     net::SocketAddr,
     ops::{Deref, DerefMut},
@@ -91,6 +92,28 @@ fn make_mtu_error(packet_size: usize, mtu: usize) -> io::Error {
     io::Error::other(format!("UDP packet {} > MTU {}", packet_size, mtu))
 }
 
+/// Loopback traffic (e.g. a local SIP003u plugin on 127.0.0.1 or [::1]) must
+/// not be bound to a physical interface, tagged with fwmark, or passed to Android
+/// VpnService.protect() (which binds the socket to the underlying physical network).
+fn connect_opts_for_peer<'a>(peer: &SocketAddr, opts: &'a ConnectOpts) -> Cow<'a, ConnectOpts> {
+    if !peer.ip().is_loopback() {
+        return Cow::Borrowed(opts);
+    }
+    let mut local_opts = opts.clone();
+    local_opts.bind_local_addr = None;
+    local_opts.bind_interface = None;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        local_opts.fwmark = None;
+    }
+    #[cfg(target_os = "android")]
+    {
+        local_opts.vpn_protect_path = None;
+        local_opts.vpn_socket_protect = None;
+    }
+    Cow::Owned(local_opts)
+}
+
 /// Wrappers for outbound `UdpSocket`
 #[derive(Debug)]
 pub struct UdpSocket {
@@ -107,13 +130,15 @@ impl UdpSocket {
     ) -> io::Result<Self> {
         let socket = match *addr {
             ServerAddr::SocketAddr(ref remote_addr) => {
-                let socket = create_outbound_udp_socket(From::from(remote_addr), opts).await?;
+                let effective_opts = connect_opts_for_peer(remote_addr, opts);
+                let socket = create_outbound_udp_socket(From::from(remote_addr), &effective_opts).await?;
                 socket.connect(remote_addr).await?;
                 socket
             }
             ServerAddr::DomainName(ref dname, port) => {
                 lookup_then!(context, dname, port, |remote_addr| {
-                    let s = create_outbound_udp_socket(From::from(&remote_addr), opts).await?;
+                    let effective_opts = connect_opts_for_peer(&remote_addr, opts);
+                    let s = create_outbound_udp_socket(From::from(&remote_addr), &effective_opts).await?;
                     s.connect(remote_addr).await.map(|_| s)
                 })?
                 .1
@@ -130,13 +155,15 @@ impl UdpSocket {
     pub async fn connect_remote_with_opts(context: &Context, addr: &Address, opts: &ConnectOpts) -> io::Result<Self> {
         let socket = match *addr {
             Address::SocketAddress(ref remote_addr) => {
-                let socket = create_outbound_udp_socket(From::from(remote_addr), opts).await?;
+                let effective_opts = connect_opts_for_peer(remote_addr, opts);
+                let socket = create_outbound_udp_socket(From::from(remote_addr), &effective_opts).await?;
                 socket.connect(remote_addr).await?;
                 socket
             }
             Address::DomainNameAddress(ref dname, port) => {
                 lookup_then!(context, dname, port, |remote_addr| {
-                    let s = create_outbound_udp_socket(From::from(&remote_addr), opts).await?;
+                    let effective_opts = connect_opts_for_peer(&remote_addr, opts);
+                    let s = create_outbound_udp_socket(From::from(&remote_addr), &effective_opts).await?;
                     s.connect(remote_addr).await.map(|_| s)
                 })?
                 .1
@@ -151,7 +178,8 @@ impl UdpSocket {
 
     /// Connects to shadowsocks server
     pub async fn connect_with_opts(addr: &SocketAddr, opts: &ConnectOpts) -> io::Result<Self> {
-        let socket = create_outbound_udp_socket(From::from(addr), opts).await?;
+        let effective_opts = connect_opts_for_peer(addr, opts);
+        let socket = create_outbound_udp_socket(From::from(addr), &effective_opts).await?;
         socket.connect(addr).await?;
         Ok(Self {
             socket,
@@ -444,5 +472,49 @@ impl std::os::windows::io::AsRawSocket for UdpSocket {
 impl std::os::windows::io::AsSocket for UdpSocket {
     fn as_socket(&self) -> std::os::windows::io::BorrowedSocket<'_> {
         self.socket.as_socket()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn connect_opts_for_peer_strips_protect_and_interface_for_loopback() {
+        let mut opts = ConnectOpts::default();
+        opts.bind_interface = Some("eth0".to_owned());
+        opts.bind_local_addr = Some(SocketAddr::new(Ipv4Addr::new(192, 0, 2, 10).into(), 0));
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            opts.fwmark = Some(42);
+        }
+        #[cfg(target_os = "android")]
+        {
+            opts.vpn_protect_path = Some("protect_path".into());
+        }
+
+        let v4_loop = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 1080);
+        let stripped_v4 = connect_opts_for_peer(&v4_loop, &opts);
+        assert!(stripped_v4.bind_interface.is_none());
+        assert!(stripped_v4.bind_local_addr.is_none());
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        assert!(stripped_v4.fwmark.is_none());
+        #[cfg(target_os = "android")]
+        assert!(stripped_v4.vpn_protect_path.is_none());
+
+        let v6_loop = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 1080);
+        let stripped_v6 = connect_opts_for_peer(&v6_loop, &opts);
+        assert!(stripped_v6.bind_interface.is_none());
+        assert!(stripped_v6.bind_local_addr.is_none());
+
+        let remote = SocketAddr::new(Ipv4Addr::new(8, 8, 8, 8).into(), 53);
+        let kept = connect_opts_for_peer(&remote, &opts);
+        assert_eq!(kept.bind_interface.as_deref(), Some("eth0"));
+        assert!(kept.bind_local_addr.is_some());
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        assert_eq!(kept.fwmark, Some(42));
+        #[cfg(target_os = "android")]
+        assert!(kept.vpn_protect_path.is_some());
     }
 }

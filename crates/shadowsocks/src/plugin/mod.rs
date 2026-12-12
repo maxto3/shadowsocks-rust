@@ -81,7 +81,7 @@ impl Plugin {
             ServerAddr::DomainName(..) => Ipv4Addr::LOCALHOST.into(),
         };
 
-        let local_addr = get_local_port(loop_ip)?;
+        let local_addr = get_local_port(loop_ip, c.plugin_mode)?;
 
         match start_plugin(c, remote_addr, &local_addr, mode) {
             Err(err) => {
@@ -131,9 +131,10 @@ impl Plugin {
 
     /// Check if plugin have been started
     pub async fn wait_started(&self, timeout: Duration) -> bool {
-        // Only test started with TCP connect()
-        // XXX: Is there an easy way to test if UDP port was listening? (no ICMP!)
+        // For UDP-only plugins there is no TCP listener to probe; allow a brief
+        // grace period for the child process to bind its UDP socket.
         if !self.mode.enable_tcp() {
+            time::sleep(timeout.min(Duration::from_millis(50))).await;
             return true;
         }
 
@@ -252,9 +253,31 @@ fn start_plugin(plugin: &PluginConfig, remote: &ServerAddr, local: &SocketAddr, 
     cmd.spawn()
 }
 
-fn get_local_port(loop_ip: IpAddr) -> io::Result<SocketAddr> {
-    let listener = TcpListener::bind(SocketAddr::new(loop_ip, 0))?;
-    listener.local_addr()
+fn get_local_port(loop_ip: IpAddr, mode: Mode) -> io::Result<SocketAddr> {
+    if !mode.enable_udp() {
+        let listener = TcpListener::bind(SocketAddr::new(loop_ip, 0))?;
+        return listener.local_addr();
+    }
+    if !mode.enable_tcp() {
+        let udp = std::net::UdpSocket::bind(SocketAddr::new(loop_ip, 0))?;
+        return udp.local_addr();
+    }
+
+    const MAX_ATTEMPTS: usize = 16;
+    let mut last_err = None;
+    for _ in 0..MAX_ATTEMPTS {
+        let listener = TcpListener::bind(SocketAddr::new(loop_ip, 0))?;
+        let addr = listener.local_addr()?;
+        match std::net::UdpSocket::bind(addr) {
+            Ok(_udp) => return Ok(addr),
+            Err(err) if err.kind() == io::ErrorKind::AddrInUse => {
+                last_err = Some(err);
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::AddrInUse, "no free TCP+UDP port found")))
 }
 
 #[cfg(test)]
@@ -264,7 +287,21 @@ mod test {
     #[test]
     fn generate_random_port() {
         let loop_ip = Ipv4Addr::LOCALHOST.into();
-        let addr = get_local_port(loop_ip).unwrap();
+        let addr = get_local_port(loop_ip, Mode::TcpOnly).unwrap();
         println!("{addr:?}");
+    }
+
+    #[test]
+    fn get_local_port_verifies_udp_for_tcp_and_udp_mode() {
+        let loop_ip: IpAddr = Ipv4Addr::LOCALHOST.into();
+        let addr = get_local_port(loop_ip, Mode::TcpAndUdp).unwrap();
+        // Both TCP and UDP must be bindable on the returned port.
+        let tcp = TcpListener::bind(addr).unwrap();
+        let udp = std::net::UdpSocket::bind(addr).unwrap();
+        drop(tcp);
+        drop(udp);
+
+        let udp_only = get_local_port(loop_ip, Mode::UdpOnly).unwrap();
+        assert_ne!(udp_only.port(), 0);
     }
 }

@@ -60,7 +60,9 @@ impl TcpStream {
 
         // Set SO_MARK for mark-based routing on Linux (since 2.6.25)
         // NOTE: This will require CAP_NET_ADMIN capability (root in most cases)
-        if let Some(mark) = opts.fwmark {
+        if !addr.ip().is_loopback()
+            && let Some(mark) = opts.fwmark
+        {
             let ret = unsafe {
                 libc::setsockopt(
                     socket.as_raw_fd(),
@@ -78,7 +80,9 @@ impl TcpStream {
         }
 
         // Set SO_BINDTODEVICE for binding to a specific interface
-        if let Some(ref iface) = opts.bind_interface {
+        if !addr.ip().is_loopback()
+            && let Some(ref iface) = opts.bind_interface
+        {
             set_bindtodevice(&socket, iface)?;
         }
 
@@ -319,11 +323,15 @@ pub async fn bind_outbound_udp_socket(bind_addr: &SocketAddr, config: &ConnectOp
     // Any traffic except localhost should be protected
     // This is a workaround for VPNService
     #[cfg(target_os = "android")]
-    android::vpn_protect(&socket, config).await?;
+    if !bind_addr.ip().is_loopback() {
+        android::vpn_protect(&socket, config).await?;
+    }
 
     // Set SO_MARK for mark-based routing on Linux (since 2.6.25)
     // NOTE: This will require CAP_NET_ADMIN capability (root in most cases)
-    if let Some(mark) = config.fwmark {
+    if !bind_addr.ip().is_loopback()
+        && let Some(mark) = config.fwmark
+    {
         let ret = unsafe {
             libc::setsockopt(
                 socket.as_raw_fd(),
@@ -341,7 +349,9 @@ pub async fn bind_outbound_udp_socket(bind_addr: &SocketAddr, config: &ConnectOp
     }
 
     // Set SO_BINDTODEVICE for binding to a specific interface
-    if let Some(ref iface) = config.bind_interface {
+    if !bind_addr.ip().is_loopback()
+        && let Some(ref iface) = config.bind_interface
+    {
         set_bindtodevice(&socket, iface)?;
     }
 
@@ -400,7 +410,8 @@ mod android {
         let mut response = [0; 1];
         stream.read_exact(&mut response).await?;
 
-        if response[0] == 0xFF {
+        // shadowsocks-android VpnService.ProtectWorker writes 0 on success and 1 on failure.
+        if response[0] != 0 {
             return Err(io::Error::other("protect() failed"));
         }
 
