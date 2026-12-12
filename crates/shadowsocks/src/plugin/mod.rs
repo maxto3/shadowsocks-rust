@@ -16,7 +16,8 @@ use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener},
     process::ExitStatus,
-    time::{Duration, Instant},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use log::{debug, error};
@@ -253,7 +254,39 @@ fn start_plugin(plugin: &PluginConfig, remote: &ServerAddr, local: &SocketAddr, 
     cmd.spawn()
 }
 
-fn get_local_port(loop_ip: IpAddr, mode: Mode) -> io::Result<SocketAddr> {
+fn next_ephemeral_candidate() -> u16 {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mixed = nanos
+        .wrapping_add(seq.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        .rotate_left(17)
+        .wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    49152 + (mixed % (65535 - 49152 + 1)) as u16
+}
+
+fn try_bind_tcp_and_udp(loop_ip: IpAddr, candidate_port: Option<u16>) -> io::Result<SocketAddr> {
+    let port = candidate_port.unwrap_or(0);
+    let listener = TcpListener::bind(SocketAddr::new(loop_ip, port))?;
+    let addr = listener.local_addr()?;
+    let _udp = std::net::UdpSocket::bind(addr)?;
+    Ok(addr)
+}
+
+fn try_bind_udp_and_tcp(loop_ip: IpAddr) -> io::Result<SocketAddr> {
+    let udp = std::net::UdpSocket::bind(SocketAddr::new(loop_ip, 0))?;
+    let addr = udp.local_addr()?;
+    let _listener = TcpListener::bind(addr)?;
+    Ok(addr)
+}
+
+fn get_local_port_with<F>(loop_ip: IpAddr, mode: Mode, mut bind_both: F) -> io::Result<SocketAddr>
+where
+    F: FnMut(IpAddr, Option<u16>, usize) -> io::Result<SocketAddr>,
+{
     if !mode.enable_udp() {
         let listener = TcpListener::bind(SocketAddr::new(loop_ip, 0))?;
         return listener.local_addr();
@@ -263,14 +296,19 @@ fn get_local_port(loop_ip: IpAddr, mode: Mode) -> io::Result<SocketAddr> {
         return udp.local_addr();
     }
 
-    const MAX_ATTEMPTS: usize = 16;
+    const MAX_ATTEMPTS: usize = 64;
     let mut last_err = None;
-    for _ in 0..MAX_ATTEMPTS {
-        let listener = TcpListener::bind(SocketAddr::new(loop_ip, 0))?;
-        let addr = listener.local_addr()?;
-        match std::net::UdpSocket::bind(addr) {
-            Ok(_udp) => return Ok(addr),
-            Err(err) if err.kind() == io::ErrorKind::AddrInUse => {
+    for attempt in 0..MAX_ATTEMPTS {
+        let candidate = if attempt < 4 {
+            None
+        } else {
+            Some(next_ephemeral_candidate())
+        };
+        match bind_both(loop_ip, candidate, attempt) {
+            Ok(addr) => return Ok(addr),
+            // On Windows, Hyper-V / WinNAT reserves protocol-specific port ranges, so a
+            // TCP-assigned port can fail UDP bind with WSAEACCES (PermissionDenied).
+            Err(err) if matches!(err.kind(), io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied) => {
                 last_err = Some(err);
                 continue;
             }
@@ -278,6 +316,16 @@ fn get_local_port(loop_ip: IpAddr, mode: Mode) -> io::Result<SocketAddr> {
         }
     }
     Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::AddrInUse, "no free TCP+UDP port found")))
+}
+
+fn get_local_port(loop_ip: IpAddr, mode: Mode) -> io::Result<SocketAddr> {
+    get_local_port_with(loop_ip, mode, |ip, candidate, attempt| {
+        if candidate.is_none() && attempt >= 2 {
+            try_bind_udp_and_tcp(ip)
+        } else {
+            try_bind_tcp_and_udp(ip, candidate)
+        }
+    })
 }
 
 #[cfg(test)]
@@ -303,5 +351,24 @@ mod test {
 
         let udp_only = get_local_port(loop_ip, Mode::UdpOnly).unwrap();
         assert_ne!(udp_only.port(), 0);
+    }
+
+    #[test]
+    fn get_local_port_retries_on_permission_denied_and_switches_to_candidates() {
+        let loop_ip: IpAddr = Ipv4Addr::LOCALHOST.into();
+        let mut saw_random_candidate = false;
+        let addr = get_local_port_with(loop_ip, Mode::TcpAndUdp, |ip, candidate, attempt| {
+            if attempt < 4 {
+                assert!(candidate.is_none());
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "excluded port range"));
+            }
+            let port = candidate.expect("expected explicit random candidate after OS attempts");
+            assert!((49152..=65535).contains(&port));
+            saw_random_candidate = true;
+            Ok(SocketAddr::new(ip, port))
+        })
+        .unwrap();
+        assert!(saw_random_candidate);
+        assert!((49152..=65535).contains(&addr.port()));
     }
 }
