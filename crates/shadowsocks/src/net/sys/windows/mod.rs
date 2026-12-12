@@ -59,8 +59,10 @@ impl TcpStream {
             SocketAddr::V6(..) => TcpSocket::new_v6()?,
         };
 
-        // Binds to a specific network interface (device)
-        if let Some(ref iface) = opts.bind_interface {
+        // Binds to a specific network interface (device) unless connecting to loopback.
+        if !addr.ip().is_loopback()
+            && let Some(ref iface) = opts.bind_interface
+        {
             set_ip_unicast_if(&socket, &addr, iface)?;
         }
 
@@ -487,7 +489,9 @@ pub async fn bind_outbound_udp_socket(bind_addr: &SocketAddr, opts: &ConnectOpts
 
     let socket = Socket::new(Domain::for_address(*bind_addr), Type::DGRAM, Some(Protocol::UDP))?;
 
-    if let Some(ref iface) = opts.bind_interface {
+    if !bind_addr.ip().is_loopback()
+        && let Some(ref iface) = opts.bind_interface
+    {
         set_ip_unicast_if(&socket, bind_addr, iface)?;
     }
 

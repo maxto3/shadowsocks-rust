@@ -15,6 +15,7 @@ pub fn plugin_cmd(plugin: &PluginConfig, remote: &ServerAddr, local: &SocketAddr
         .env("SS_REMOTE_PORT", remote.port().to_string())
         .env("SS_LOCAL_HOST", local.ip().to_string())
         .env("SS_LOCAL_PORT", local.port().to_string())
+        .env("SS_PLUGIN_MODE", plugin.plugin_mode.as_str())
         .stdin(Stdio::null())
         .kill_on_drop(true);
 
@@ -27,4 +28,34 @@ pub fn plugin_cmd(plugin: &PluginConfig, remote: &ServerAddr, local: &SocketAddr
     }
 
     cmd
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Mode;
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    #[test]
+    fn plugin_cmd_passes_ss_plugin_mode_env() {
+        let remote = ServerAddr::from(SocketAddr::new(Ipv4Addr::new(192, 0, 2, 1).into(), 8388));
+        let local = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 10800);
+
+        for mode in [Mode::TcpOnly, Mode::TcpAndUdp, Mode::UdpOnly] {
+            let cfg = PluginConfig {
+                plugin: "kcptun".to_owned(),
+                plugin_opts: Some("mode=fast".to_owned()),
+                plugin_args: vec![],
+                plugin_mode: mode,
+            };
+            let cmd = plugin_cmd(&cfg, &remote, &local, PluginMode::Client);
+            let envs: Vec<_> = cmd.as_std().get_envs().collect();
+            assert!(
+                envs.iter().any(|(k, v)| *k == "SS_PLUGIN_MODE" && *v == Some(mode.as_str().as_ref())),
+                "missing SS_PLUGIN_MODE={} in {:?}",
+                mode.as_str(),
+                envs
+            );
+        }
+    }
 }
